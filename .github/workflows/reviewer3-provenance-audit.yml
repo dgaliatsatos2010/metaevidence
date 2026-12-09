@@ -3,6 +3,7 @@ name: Reviewer 3 provenance audit probe
 on:
   push:
     branches: [main]
+  pull_request:
 
 permissions:
   contents: read
