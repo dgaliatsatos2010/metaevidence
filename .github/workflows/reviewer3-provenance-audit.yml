@@ -1,0 +1,35 @@
+name: Reviewer 3 provenance audit probe
+
+on:
+  push:
+    branches:
+      - reviewer3-provenance-audit-2026-12-09
+  workflow_dispatch:
+
+jobs:
+  provenance-probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Run live multi-source provenance probe
+        env:
+          NCBI_EMAIL: "galiatsatos.dimitrios@ac.eap.gr"
+          OPENALEX_EMAIL: "galiatsatos.dimitrios@ac.eap.gr"
+          CROSSREF_MAILTO: "galiatsatos.dimitrios@ac.eap.gr"
+          EUROPE_PMC_EMAIL: "galiatsatos.dimitrios@ac.eap.gr"
+        run: python benchmarks/reviewer3_provenance_probe.py
+      - name: Upload probe artefacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reviewer3-provenance-probe
+          path: reviewer3_probe_outputs/
+          retention-days: 30
