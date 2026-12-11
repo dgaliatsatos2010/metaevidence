@@ -87,3 +87,17 @@ with open(out/"endnote_simple_baseline_results.csv","w",newline="") as f:
     w.writeheader(); w.writerows(rows)
 (out/"endnote_simple_baseline_results.json").write_text(json.dumps(rows,indent=2))
 print(json.dumps(rows,indent=2))
+
+
+# Inspect archived ASySD pair artefacts from the original validation project.
+osf_pairs={
+    "depression_asysd_pairs.csv":"https://osf.io/download/2tkc9/",
+    "srsr_asysd_pairs.csv":"https://osf.io/download/g5kzt/",
+}
+for fn,url in osf_pairs.items():
+    req=urllib.request.Request(url,headers={"User-Agent":"MetaEvidence-Reviewer3-Audit/1.0"})
+    with urllib.request.urlopen(req,timeout=300) as r:
+        raw=r.read()
+    (out/fn).write_bytes(raw)
+    txt=raw[:200000].decode("latin1",errors="replace")
+    (out/(fn+".head.txt")).write_text("\n".join(txt.splitlines()[:8]))
