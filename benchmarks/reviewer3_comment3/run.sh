@@ -59,8 +59,8 @@ for n in nodes:
 (out/"osf_listing.json").write_text(json.dumps(items,indent=2))
 
 targets={
- "Depression":"final_labelled_depression_duplicates_calc_performance.csv",
- "SRSR":"final_labelled_SRSR_duplicates_calc_performance.csv",
+ "Depression":"Depression_duplicates_labelled.csv",
+ "SRSR":"SRSR_duplicates_labelled.csv",
 }
 selected={}
 for label,fn in targets.items():
@@ -70,7 +70,7 @@ for label,fn in targets.items():
     selected[label]=matches[0]
     url=matches[0]["download"]
     if not url: raise RuntimeError(f"No download URL for {fn}")
-    dest=datadir/f"{label.lower()}_final_labelled.csv"
+    dest=datadir/f"{label.lower()}_duplicates_labelled.csv"
     req=urllib.request.Request(url,headers=UA)
     with urllib.request.urlopen(req,timeout=600) as r, open(dest,"wb") as w:
         while True:
@@ -108,7 +108,7 @@ def metrics(gold,pred):
 
 simple_results={}
 for label in targets:
-    path=datadir/f"{label.lower()}_final_labelled.csv"
+    path=datadir/f"{label.lower()}_duplicates_labelled.csv"
     import pandas as pd
     df=pd.read_csv(path,low_memory=False,encoding=("latin1" if label=="SRSR" else "utf-8-sig"),encoding_errors="replace")
     cols=list(df.columns)
@@ -229,8 +229,8 @@ run_one <- function(label,path){
   m
 }
 
-dep <- run_one("Depression","reviewer3_comment3_outputs/data/depression_final_labelled.csv")
-srsr <- run_one("SRSR","reviewer3_comment3_outputs/data/srsr_final_labelled.csv")
+dep <- run_one("Depression","reviewer3_comment3_outputs/data/depression_duplicates_labelled.csv")
+srsr <- run_one("SRSR","reviewer3_comment3_outputs/data/srsr_duplicates_labelled.csv")
 all <- bind_rows(dep,srsr)
 write.csv(all,"reviewer3_comment3_outputs/asysd_default_results.csv",row.names=FALSE)
 print(all)
