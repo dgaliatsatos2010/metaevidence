@@ -183,7 +183,7 @@ cd "$GITHUB_WORKSPACE"
 set +e
 Rscript - <<'RS' > reviewer3_comment3_outputs/asysd_run.log 2>&1
 suppressPackageStartupMessages({
- library(dplyr); library(tidyr); library(RecordLinkage); library(utf8); library(igraph); library(progressr); library(shiny); library(rlang)
+ library(dplyr); library(tidyr); library(RecordLinkage); library(utf8); library(igraph)
 })
 # Source package R code directly at a pinned source commit.
 rfiles <- list.files("/tmp/ASySD/R", pattern="\\.R$", full.names=TRUE)
