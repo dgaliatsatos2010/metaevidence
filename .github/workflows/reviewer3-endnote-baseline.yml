@@ -1,0 +1,21 @@
+name: Reviewer 3 EndNote baseline
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  endnote:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python benchmarks/reviewer3_comment3/endnote_baseline.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reviewer3-endnote-baseline
+          path: reviewer3_endnote_outputs/
+          retention-days: 30
