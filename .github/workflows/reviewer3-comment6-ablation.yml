@@ -9,7 +9,7 @@ permissions:
 jobs:
   ablation:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,196 +21,97 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -e .
-      - name: Fetch and normalize ASySD
+      - name: Fetch and normalize ASySD benchmark files
         run: |
           python benchmarks/fetch_asysd_validation.py --destination external_validation_data/asysd_raw
           python benchmarks/normalize_asysd_encoding.py external_validation_data/asysd_raw external_validation_data/asysd_utf8
-      - name: Write ablation analysis
-        run: |
-          cat > /tmp/r3c6.py <<'PY'
-          import json, copy, math
-          from collections import Counter, defaultdict
-          from pathlib import Path
-          from metaevidence.external_validation import ExternalGoldDataset, ExternalRemovalGoldDataset, RemovalLabelBenchmark, DedupPartitionBenchmark
-          from metaevidence.dedup import ConfidenceDeduplicationEngine, _norm_text, _substantive_tokens, _lead_author_key, _metadata_text
-
-          ROOT=Path("external_validation_data/asysd_utf8")
-          OUT=Path("r3c6_outputs"); OUT.mkdir(exist_ok=True)
-          FILES={
-            "Diabetes":ROOT/"Diabetes_duplicates_labelled.csv",
-            "Neuroimaging":ROOT/"NeuroImaging_duplicates_labelled.csv",
-          }
-
-          def load(path,name):
-              part=ExternalGoldDataset.from_delimited(path,name=name,group_column="duplicateid")
-              rem=ExternalRemovalGoldDataset.from_delimited(path,name=name,label_column="label")
-              return part,rem
-
-          def metrics_for_engine(part, rem, engine):
-              rr=RemovalLabelBenchmark.evaluate(rem,engine=engine,retention_mode="engine_quality")
-              # re-use equivalent engine independently for partition to avoid state assumptions
-              pp=DedupPartitionBenchmark.evaluate(part,engine=engine)
-              m=rr.metrics; p=pp.metrics
-              return {
-                "sensitivity":m.sensitivity,"specificity":m.specificity,"precision":m.precision,"f1":m.f1,
-                "false_unique_removals":m.false_positive,"missed_duplicates":m.false_negative,
-                "partition_duplicate_recall":p.duplicate_recall,"partition_singular_retention":p.singular_retention,
-                "partition_error_fraction":p.partition_error_fraction,
-                "candidate_pairs":m.candidate_pairs,"review_pairs":m.review_pairs
-              }
-
-          # Feature-group system ablations: field masking affects candidate generation and scoring.
-          masks = {
-            "full_default": lambda r: None,
-            "no_identifiers": lambda r: [setattr(r,a,None) for a in ("doi","pmid","wos_ut","scopus_eid","openalex_id")],
-            "no_title": lambda r: setattr(r,"title",""),
-            "no_author_year": lambda r: (setattr(r,"authors",[]), setattr(r,"year",None)),
-            "no_journal_volume_issue_pages": lambda r: (setattr(r,"journal",None), [r.metadata.pop(k,None) for k in ("volume","issue","pages","page","page_range")]),
-          }
-          feature_rows=[]
-          for name,path in FILES.items():
-              part,rem=load(path,name)
-              for variant,fn in masks.items():
-                  p2=copy.deepcopy(part); r2=copy.deepcopy(rem)
-                  for r in p2.records: fn(r)
-                  for r in r2.records: fn(r)
-                  eng=ConfidenceDeduplicationEngine()
-                  vals=metrics_for_engine(p2,r2,eng)
-                  feature_rows.append({"dataset":name,"variant":variant,**vals})
-          (OUT/"feature_ablation.json").write_text(json.dumps(feature_rows,indent=2))
-
-          # Threshold sensitivity on development datasets.
-          threshold_rows=[]
-          settings=[]
-          for a in (0.975,0.985,0.995):
-              settings.append((f"auto_{a:.3f}",dict(auto_merge_threshold=a)))
-          for f in (0.90,0.94,0.98):
-              settings.append((f"fuzzy_{f:.2f}",dict(fuzzy_threshold=f)))
-          for r in (0.65,0.75,0.85):
-              settings.append((f"review_{r:.2f}",dict(review_threshold=r)))
-          seen=set()
-          for name,path in FILES.items():
-              part,rem=load(path,name)
-              for label,kwargs in settings:
-                  key=(label,tuple(sorted(kwargs.items())))
-                  eng=ConfidenceDeduplicationEngine(**kwargs)
-                  vals=metrics_for_engine(part,rem,eng)
-                  threshold_rows.append({"dataset":name,"setting":label,**kwargs,**vals})
-          (OUT/"threshold_sensitivity.json").write_text(json.dumps(threshold_rows,indent=2))
-
-          # Blocking-family ablation on Neuroimaging (> exhaustive_limit).
-          part,rem=load(FILES["Neuroimaging"],"Neuroimaging")
-          records=part.records
-          gold=part.gold_group_ids
-          members=defaultdict(list)
-          for i,g in enumerate(gold): members[g].append(i)
-          gold_pairs=set()
-          for inds in members.values():
-              for x in range(len(inds)):
-                  for y in range(x+1,len(inds)): gold_pairs.add((inds[x],inds[y]))
-
-          def block_pairs(enabled):
-              blocks=defaultdict(list)
-              for idx,r in enumerate(records):
-                  if "identifiers" in enabled:
-                      if r.doi: blocks[f"doi:{r.doi}"].append(idx)
-                      for attr in ("pmid","wos_ut","scopus_eid","openalex_id"):
-                          v=getattr(r,attr)
-                          if v: blocks[f"{attr}:{str(v).lower()}"].append(idx)
-                  if "title" in enabled:
-                      title=_norm_text(r.title)
-                      if title:
-                          blocks[f"title_exact:{title}"].append(idx)
-                          sig_tokens=sorted(_substantive_tokens(r.title))[:4]
-                          if sig_tokens:
-                              sig="|".join(sig_tokens)
-                              if r.year is not None:
-                                  for y in (r.year-1,r.year,r.year+1): blocks[f"title_sig_year:{sig}:{y}"].append(idx)
-                              else: blocks[f"title_sig:{sig}"].append(idx)
-                  if "author_year" in enabled:
-                      lead=_lead_author_key(r)
-                      if lead and r.year is not None:
-                          for y in (r.year-1,r.year,r.year+1): blocks[f"author_year:{lead}:{y}"].append(idx)
-                  if "jvp" in enabled:
-                      journal=_norm_text(r.journal); volume=_metadata_text(r,"volume"); pages=_metadata_text(r,"pages","page","page_range")
-                      if journal and volume and pages: blocks[f"jvp:{journal}:{_norm_text(volume)}:{_norm_text(pages)}"].append(idx)
-              pairs=set()
-              for inds in blocks.values():
-                  u=sorted(set(inds))
-                  if len(u)>500: continue
-                  for x,i in enumerate(u):
-                      for j in u[x+1:]: pairs.add((i,j))
-              return pairs
-
-          allfam={"identifiers","title","author_year","jvp"}
-          blocking_variants={
-            "full":allfam,
-            "without_identifiers":allfam-{"identifiers"},
-            "without_title":allfam-{"title"},
-            "without_author_year":allfam-{"author_year"},
-            "without_jvp":allfam-{"jvp"},
-            "identifiers_only":{"identifiers"},
-            "title_only":{"title"},
-            "author_year_only":{"author_year"},
-            "jvp_only":{"jvp"},
-          }
-          blocking_rows=[]
-          for label,en in blocking_variants.items():
-              pairs=block_pairs(en)
-              hit=len(gold_pairs & pairs)
-              blocking_rows.append({"dataset":"Neuroimaging","variant":label,"candidate_pairs":len(pairs),
-                                    "gold_duplicate_pairs":len(gold_pairs),"gold_pairs_captured":hit,
-                                    "blocking_recall":hit/len(gold_pairs)})
-          (OUT/"blocking_ablation.json").write_text(json.dumps(blocking_rows,indent=2))
-
-          # Representative rule sensitivity on fixed default clusters.
-          def predicted_groups(n,result):
-              return DedupPartitionBenchmark._predicted_groups(n,result)
-
-          def score_default(r): return ConfidenceDeduplicationEngine._record_quality(r)
-          def score_completeness(r):
-              return sum([
-                  bool(r.doi), bool(r.abstract), bool(r.authors), bool(r.journal), bool(r.year),
-                  bool(r.title), bool(r.identifiers), bool(r.source_hits)
-              ])
-          def score_identifiers(r):
-              return 4*bool(r.doi)+len(r.identifiers)+len(r.source_hits)
-          def score_content(r):
-              return 2*bool(r.abstract)+bool(r.authors)+bool(r.journal)+bool(r.year)+min(len(r.title),200)/200
-
-          rep_rows=[]
-          for name,path in FILES.items():
-              part,rem=load(path,name)
-              eng=ConfidenceDeduplicationEngine()
-              result=eng.deduplicate(rem.records)
-              groups=predicted_groups(rem.n_records,result)
-              clusters=defaultdict(list)
-              for i,g in enumerate(groups): clusters[g].append(i)
-              strategies={
-                  "default_quality":lambda inds:max(inds,key=lambda i:score_default(rem.records[i])),
-                  "first_in_cluster":lambda inds:min(inds),
-                  "simple_completeness":lambda inds:max(inds,key=lambda i:(score_completeness(rem.records[i]),-i)),
-                  "identifier_priority":lambda inds:max(inds,key=lambda i:(score_identifiers(rem.records[i]),-i)),
-                  "content_priority":lambda inds:max(inds,key=lambda i:(score_content(rem.records[i]),-i)),
-              }
-              for label,chooser in strategies.items():
-                  pred=[False]*rem.n_records
-                  for inds in clusters.values():
-                      rep=chooser(inds)
-                      for i in inds: pred[i]=(i!=rep)
-                  m=RemovalLabelBenchmark._metrics(rem,pred,result)
-                  rep_rows.append({"dataset":name,"strategy":label,"sensitivity":m.sensitivity,
-                                   "specificity":m.specificity,"precision":m.precision,"f1":m.f1,
-                                   "false_unique_removals":m.false_positive,"missed_duplicates":m.false_negative})
-          (OUT/"representative_sensitivity.json").write_text(json.dumps(rep_rows,indent=2))
-
-          summary={"feature_ablation":feature_rows,"threshold_sensitivity":threshold_rows,
-                   "blocking_ablation":blocking_rows,"representative_sensitivity":rep_rows}
-          (OUT/"r3c6_all.json").write_text(json.dumps(summary,indent=2))
-          print(json.dumps(summary,indent=2))
-          PY
       - name: Run development-only ablation
-        run: python /tmp/r3c6.py
+        run: |
+          cat > /tmp/r3c6_ablation.py <<'PY'
+          import json, csv
+          from pathlib import Path
+          from metaevidence.dedup import ConfidenceDeduplicationEngine
+          from metaevidence.external_validation import ExternalRemovalGoldDataset, RemovalLabelBenchmark
+
+          data_dir=Path("external_validation_data/asysd_utf8")
+          out=Path("r3c6_outputs"); out.mkdir(exist_ok=True)
+          files={
+              "Diabetes": data_dir/"Diabetes_duplicates_labelled.csv",
+              "Neuroimaging": data_dir/"NeuroImaging_duplicates_labelled.csv",
+          }
+          datasets={}
+          for name,path in files.items():
+              datasets[name]=ExternalRemovalGoldDataset.from_delimited(
+                  path, name=name, label_column="final_label", positive_values=("Duplicate",)
+              )
+
+          BASE=dict(ConfidenceDeduplicationEngine.DEFAULT_WEIGHTS)
+
+          class FirstRecordEngine(ConfidenceDeduplicationEngine):
+              @staticmethod
+              def _record_quality(record):
+                  return 0.0
+
+          class DOIOnlyRepEngine(ConfidenceDeduplicationEngine):
+              @staticmethod
+              def _record_quality(record):
+                  return 1.0 if record.doi else 0.0
+
+          variants=[]
+          def add(name, maker, scope=("Diabetes","Neuroimaging"), category=""):
+              variants.append((name,maker,scope,category))
+
+          add("baseline", lambda: ConfidenceDeduplicationEngine(), category="reference")
+          add("rules_only", lambda: ConfidenceDeduplicationEngine(weights={k:0.0 for k in BASE}), category="simpler alternative")
+          add("no_identifier_weight_terms", lambda: ConfidenceDeduplicationEngine(weights={
+              "doi_exact":0.0,"doi_conflict":0.0,"strong_id_exact":0.0,"strong_id_conflict":0.0
+          }), category="feature-group ablation")
+          add("no_title_weight_terms", lambda: ConfidenceDeduplicationEngine(weights={
+              "title_similarity":0.0,"title_token_jaccard":0.0
+          }), category="feature-group ablation")
+          add("no_author_year_journal_weights", lambda: ConfidenceDeduplicationEngine(weights={
+              "author_similarity":0.0,"year_similarity":0.0,"journal_similarity":0.0
+          }), category="feature-group ablation")
+          add("no_volume_issue_pages_weights", lambda: ConfidenceDeduplicationEngine(weights={
+              "volume_exact":0.0,"issue_exact":0.0,"pages_exact":0.0
+          }), category="feature-group ablation")
+          add("auto_threshold_0.970", lambda: ConfidenceDeduplicationEngine(auto_merge_threshold=0.970), category="threshold sensitivity")
+          add("auto_threshold_0.995", lambda: ConfidenceDeduplicationEngine(auto_merge_threshold=0.995), category="threshold sensitivity")
+          add("review_threshold_0.60", lambda: ConfidenceDeduplicationEngine(review_threshold=0.60), category="threshold sensitivity")
+          add("review_threshold_0.85", lambda: ConfidenceDeduplicationEngine(review_threshold=0.85), category="threshold sensitivity")
+          add("fuzzy_threshold_0.90", lambda: ConfidenceDeduplicationEngine(fuzzy_threshold=0.90), category="threshold sensitivity")
+          add("fuzzy_threshold_0.98", lambda: ConfidenceDeduplicationEngine(fuzzy_threshold=0.98), category="threshold sensitivity")
+          add("first_record_representative", lambda: FirstRecordEngine(), category="representative sensitivity")
+          add("doi_priority_representative", lambda: DOIOnlyRepEngine(), category="representative sensitivity")
+          add("exhaustive_pairing", lambda: ConfidenceDeduplicationEngine(exhaustive_limit=100000), scope=("Neuroimaging",), category="blocking sensitivity")
+
+          rows=[]
+          for vname,maker,scope,cat in variants:
+              for dname in scope:
+                  ds=datasets[dname]
+                  eng=maker()
+                  result=RemovalLabelBenchmark.evaluate(ds,engine=eng,retention_mode="engine_quality")
+                  m=result.metrics
+                  stats=result.deduplication.stats
+                  row={
+                      "variant":vname,"category":cat,"dataset":dname,
+                      "sensitivity":m.sensitivity,"specificity":m.specificity,
+                      "precision":m.precision,"f1":m.f1,"accuracy":m.accuracy,
+                      "false_unique_removals":m.removed_singulars,
+                      "missed_duplicates":m.missed_duplicates,
+                      "predicted_duplicates_removed":m.predicted_duplicates_removed,
+                      "candidate_pairs":stats.candidate_pairs if stats else None,
+                      "review_pairs":stats.review_pairs if stats else None,
+                      "auto_merge_pairs":stats.auto_merge_pairs if stats else None,
+                      "used_exhaustive_pairing":stats.used_exhaustive_pairing if stats else None,
+                  }
+                  rows.append(row); print(json.dumps(row))
+
+          with (out/"r3c6_ablation_results.csv").open("w",newline="",encoding="utf-8") as f:
+              w=csv.DictWriter(f,fieldnames=list(rows[0])); w.writeheader(); w.writerows(rows)
+          (out/"r3c6_ablation_results.json").write_text(json.dumps(rows,indent=2),encoding="utf-8")
+          PY
+          python /tmp/r3c6_ablation.py
       - uses: actions/upload-artifact@v4
         with:
           name: r3c6-development-ablation
