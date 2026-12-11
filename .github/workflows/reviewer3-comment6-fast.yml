@@ -1,0 +1,127 @@
+name: Reviewer 3 Comment 6 fast ablation
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ablation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a89033dfe716ff7beae2465bdb8852d82dee35fc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install frozen package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Fetch and normalize
+        run: |
+          python benchmarks/fetch_asysd_validation.py --destination external_validation_data/asysd_raw
+          python benchmarks/normalize_asysd_encoding.py external_validation_data/asysd_raw external_validation_data/asysd_utf8
+      - name: Fast ablation
+        run: |
+          cat > /tmp/fast.py <<'PY'
+          import json
+          from collections import defaultdict
+          from pathlib import Path
+          from metaevidence.external_validation import ExternalGoldDataset, ExternalRemovalGoldDataset, DedupPartitionBenchmark
+          from metaevidence.dedup import ConfidenceDeduplicationEngine
+
+          DATA=Path("external_validation_data/asysd_utf8"); OUT=Path("r3c6_fast"); OUT.mkdir(exist_ok=True)
+
+          class ScoreAblationEngine(ConfidenceDeduplicationEngine):
+              def __init__(self, zero_weights=(), **kwargs):
+                  w=dict(self.DEFAULT_WEIGHTS)
+                  for k in zero_weights: w[k]=0.0
+                  super().__init__(weights=w, **kwargs)
+
+          def load(name,fn):
+              p=DATA/fn
+              return (ExternalGoldDataset.from_delimited(p,name=name,group_column="duplicateid"),
+                      ExternalRemovalGoldDataset.from_delimited(p,name=name,label_column="label"))
+
+          def pred_groups(n,result):
+              return DedupPartitionBenchmark._predicted_groups(n,result)
+
+          def removal_metrics(rem,result,selector=None):
+              groups=pred_groups(rem.n_records,result); cl=defaultdict(list)
+              for i,g in enumerate(groups): cl[g].append(i)
+              pred=[False]*rem.n_records
+              for inds in cl.values():
+                  if selector is None:
+                      rep=max(inds,key=lambda i: ConfidenceDeduplicationEngine._record_quality(rem.records[i]))
+                  else: rep=selector(inds,rem.records)
+                  for i in inds: pred[i]=(i!=rep)
+              tp=sum(g and p for g,p in zip(rem.gold_removed,pred)); tn=sum((not g) and (not p) for g,p in zip(rem.gold_removed,pred))
+              fp=sum((not g) and p for g,p in zip(rem.gold_removed,pred)); fn=sum(g and (not p) for g,p in zip(rem.gold_removed,pred))
+              sens=tp/(tp+fn); spec=tn/(tn+fp); prec=tp/(tp+fp) if tp+fp else 1; f1=2*prec*sens/(prec+sens) if prec+sens else 0
+              return dict(tp=tp,tn=tn,fp=fp,fn=fn,sensitivity=sens,specificity=spec,precision=prec,f1=f1)
+
+          def part_metrics(part,result):
+              pred=pred_groups(part.n_records,result); gold=part.gold_group_ids
+              pc=defaultdict(list); gc=defaultdict(list)
+              for i,g in enumerate(pred): pc[g].append(i)
+              for i,g in enumerate(gold): gc[g].append(i)
+              removed=sum(max(0,len({gold[i] for i in inds})-1) for inds in pc.values())
+              missed=sum(max(0,len({pred[i] for i in inds})-1) for inds in gc.values())
+              gd=part.n_records-len(gc)
+              return dict(partition_duplicate_recall=(1-missed/gd if gd else 1),partition_singular_retention=1-removed/len(gc),
+                          removed_singulars=removed,partition_missed_duplicates=missed)
+
+          def first_sel(inds,recs): return min(inds)
+          def doi_sel(inds,recs):
+              return max(inds,key=lambda i:(bool(recs[i].doi),bool(recs[i].abstract),len(recs[i].authors),bool(recs[i].journal),recs[i].year is not None,len(recs[i].title),-i))
+
+          fg={
+            "no_identifier_score":["doi_exact","doi_conflict","strong_id_exact","strong_id_conflict"],
+            "no_title_score":["title_similarity","title_token_jaccard"],
+            "no_author_year_journal_score":["author_similarity","year_similarity","journal_similarity"],
+            "no_volume_issue_pages_score":["volume_exact","issue_exact","pages_exact"]
+          }
+          variants=[("baseline",lambda:ConfidenceDeduplicationEngine())]
+          variants += [(n,lambda k=k:ScoreAblationEngine(zero_weights=k)) for n,k in fg.items()]
+          variants += [
+             ("auto_thr_0.970",lambda:ConfidenceDeduplicationEngine(auto_merge_threshold=.970)),
+             ("auto_thr_0.995",lambda:ConfidenceDeduplicationEngine(auto_merge_threshold=.995)),
+             ("review_thr_0.60",lambda:ConfidenceDeduplicationEngine(review_threshold=.60)),
+             ("review_thr_0.90",lambda:ConfidenceDeduplicationEngine(review_threshold=.90)),
+             ("fuzzy_thr_0.90",lambda:ConfidenceDeduplicationEngine(fuzzy_threshold=.90)),
+             ("fuzzy_thr_0.98",lambda:ConfidenceDeduplicationEngine(fuzzy_threshold=.98)),
+          ]
+          rows=[]
+          for dname,fn in [("Diabetes","Diabetes_duplicates_labelled.csv"),("Neuroimaging","NeuroImaging_duplicates_labelled.csv")]:
+              part,rem=load(dname,fn)
+              baseline_result=None
+              for vname,maker in variants:
+                  result=maker().deduplicate(part.records)
+                  if vname=="baseline": baseline_result=result
+                  m=removal_metrics(rem,result); pm=part_metrics(part,result)
+                  rows.append(dict(dataset=dname,variant=vname,**m,**pm,
+                     review_pairs=len(result.review_queue),candidate_pairs=result.stats.candidate_pairs,auto_merge_pairs=result.stats.auto_merge_pairs))
+              # blocking only: default-vs-opposite pairing mode
+              bengine=ConfidenceDeduplicationEngine(exhaustive_limit=(2 if dname=="Diabetes" else 100000))
+              result=bengine.deduplicate(part.records)
+              m=removal_metrics(rem,result); pm=part_metrics(part,result)
+              rows.append(dict(dataset=dname,variant=("blocking_forced" if dname=="Diabetes" else "exhaustive_forced"),**m,**pm,
+                     review_pairs=len(result.review_queue),candidate_pairs=result.stats.candidate_pairs,auto_merge_pairs=result.stats.auto_merge_pairs))
+              # representative criteria on fixed baseline clusters
+              for vn,sel in [("representative_first_record",first_sel),("representative_doi_priority",doi_sel)]:
+                  m=removal_metrics(rem,baseline_result,sel)
+                  rows.append(dict(dataset=dname,variant=vn,**m,partition_duplicate_recall=None,partition_singular_retention=None,
+                    removed_singulars=None,partition_missed_duplicates=None,review_pairs=len(baseline_result.review_queue),
+                    candidate_pairs=baseline_result.stats.candidate_pairs,auto_merge_pairs=baseline_result.stats.auto_merge_pairs))
+          (OUT/"ablation_results.json").write_text(json.dumps(rows,indent=2),encoding="utf-8")
+          print(json.dumps(rows,indent=2))
+          PY
+          python /tmp/fast.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r3c6-fast-ablation
+          path: r3c6_fast/
