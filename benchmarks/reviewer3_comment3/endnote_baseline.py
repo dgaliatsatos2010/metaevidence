@@ -1,4 +1,4 @@
-import urllib.request, pathlib, pandas as pd, json
+import urllib.request, pathlib, csv, json
 out=pathlib.Path("reviewer3_endnote_outputs"); out.mkdir(exist_ok=True)
 files={
 "depression_asysd_pairs.csv":"https://osf.io/download/2tkc9/",
@@ -11,7 +11,14 @@ for fn,url in files.items():
     with urllib.request.urlopen(req,timeout=600) as r:
         raw=r.read()
     p=out/fn; p.write_bytes(raw)
-    df=pd.read_csv(p,low_memory=False,encoding="latin1")
-    info={"file":fn,"shape":list(df.shape),"columns":list(df.columns),"head":df.head(5).to_dict(orient="records")}
+    with open(p,"r",encoding="latin1",errors="replace",newline="") as fh:
+        reader=csv.DictReader(fh)
+        head=[]
+        n=0
+        for row in reader:
+            n+=1
+            if len(head)<5: head.append(row)
+        cols=reader.fieldnames or []
+    info={"file":fn,"rows":n,"columns":cols,"head":head}
     (out/(fn+".info.json")).write_text(json.dumps(info,indent=2,default=str))
-    print(fn,df.shape,list(df.columns))
+    print(fn,n,cols)
