@@ -1,0 +1,181 @@
+name: Reviewer 3 Comment 6 optimized ablation
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ablation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a89033dfe716ff7beae2465bdb8852d82dee35fc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install frozen package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Fetch and normalize
+        run: |
+          python benchmarks/fetch_asysd_validation.py --destination external_validation_data/asysd_raw
+          python benchmarks/normalize_asysd_encoding.py external_validation_data/asysd_raw external_validation_data/asysd_utf8
+      - name: Optimized ablation
+        run: |
+          cat > /tmp/opt.py <<'PY'
+          import json, math
+          from collections import defaultdict
+          from pathlib import Path
+          from metaevidence.external_validation import ExternalGoldDataset, ExternalRemovalGoldDataset
+          from metaevidence.dedup import ConfidenceDeduplicationEngine, DeduplicationDecision, _norm_text
+
+          DATA=Path("external_validation_data/asysd_utf8"); OUT=Path("r3c6_opt"); OUT.mkdir(exist_ok=True)
+
+          class UF:
+              def __init__(self,n): self.p=list(range(n))
+              def find(self,x):
+                  while self.p[x]!=x:
+                      self.p[x]=self.p[self.p[x]]; x=self.p[x]
+                  return x
+              def union(self,a,b):
+                  a=self.find(a); b=self.find(b)
+                  if a!=b: self.p[b]=a
+
+          class IdentifierOnly(ConfidenceDeduplicationEngine):
+              def _candidate_pairs(self, records):
+                  n=len(records)
+                  blocks=defaultdict(list)
+                  for idx,r in enumerate(records):
+                      if r.doi: blocks["doi:"+r.doi].append(idx)
+                      for attr in ("pmid","wos_ut","scopus_eid","openalex_id"):
+                          v=getattr(r,attr)
+                          if v: blocks[f"{attr}:{str(v).lower()}"].append(idx)
+                  pairs=set()
+                  for members in blocks.values():
+                      u=sorted(set(members))
+                      if len(u)>500: continue
+                      for p,i in enumerate(u):
+                          for j in u[p+1:]: pairs.add((i,j))
+                  return pairs,False
+
+          variants = {
+            "baseline": dict(weights={}, auto=.985, review=.75, fuzzy=.94),
+            "no_identifier_score": dict(weights={"doi_exact":0,"doi_conflict":0,"strong_id_exact":0,"strong_id_conflict":0}, auto=.985,review=.75,fuzzy=.94),
+            "no_title_score": dict(weights={"title_similarity":0,"title_token_jaccard":0},auto=.985,review=.75,fuzzy=.94),
+            "no_author_year_journal_score": dict(weights={"author_similarity":0,"year_similarity":0,"journal_similarity":0},auto=.985,review=.75,fuzzy=.94),
+            "no_volume_issue_pages_score": dict(weights={"volume_exact":0,"issue_exact":0,"pages_exact":0},auto=.985,review=.75,fuzzy=.94),
+            "auto_thr_0.970": dict(weights={},auto=.970,review=.75,fuzzy=.94),
+            "auto_thr_0.995": dict(weights={},auto=.995,review=.75,fuzzy=.94),
+            "review_thr_0.60": dict(weights={},auto=.985,review=.60,fuzzy=.94),
+            "review_thr_0.90": dict(weights={},auto=.985,review=.90,fuzzy=.94),
+            "fuzzy_thr_0.90": dict(weights={},auto=.985,review=.75,fuzzy=.90),
+            "fuzzy_thr_0.98": dict(weights={},auto=.985,review=.75,fuzzy=.98),
+          }
+
+          base_weights=dict(ConfidenceDeduplicationEngine.DEFAULT_WEIGHTS)
+
+          def decide(features,a,b,v):
+              weights=dict(base_weights); weights.update(v["weights"])
+              logit=-7.5
+              for name,val in features.to_dict().items():
+                  if val is not None: logit += weights.get(name,0.0)*float(val)
+              p=1/(1+math.exp(-logit))
+              if features.doi_exact: p=max(p,.99999)
+              elif features.strong_id_exact: p=max(p,.9995)
+              if features.doi_conflict: p=min(p,.10)
+              elif features.strong_id_conflict and not features.doi_exact: p=min(p,.55)
+              if features.publication_form_conflict and not features.doi_exact and not features.strong_id_exact: p=min(p,.45)
+              if not features.doi_conflict and not features.strong_id_conflict and not features.publication_form_conflict:
+                  title_ok=(features.title_similarity or 0)>=v["fuzzy"]
+                  author_ok=features.author_similarity is not None and features.author_similarity>=.5
+                  year_ok=features.year_similarity is None or features.year_similarity>=.75
+                  if title_ok and author_ok and year_ok: p=max(p,.990)
+              ta,tb=_norm_text(a.title),_norm_text(b.title)
+              if ta and ta==tb and not features.doi_conflict and not features.publication_form_conflict:
+                  author_support=features.author_similarity is not None and features.author_similarity>=.5
+                  journal_support=features.journal_similarity is not None and features.journal_similarity>=.95
+                  year_ok=features.year_similarity is None or features.year_similarity>=.75
+                  if (author_support or journal_support) and year_ok: p=max(p,.995)
+              if features.doi_exact: p=max(p,.99999)
+              elif features.strong_id_exact: p=max(p,.9995)
+              if features.doi_conflict: p=min(p,.10)
+              if features.publication_form_conflict and not features.doi_exact and not features.strong_id_exact: p=min(p,.45)
+              if p>=v["auto"] and not features.doi_conflict and not features.publication_form_conflict: return "AUTO"
+              if p>=v["review"]: return "REVIEW"
+              return "KEEP"
+
+          def cluster_metrics(records,gold_removed,gold_groups,ufs,review_counts,candidate_count,rep_mode="default"):
+              rows={}
+              n=len(records)
+              for vn,uf in ufs.items():
+                  clusters=defaultdict(list)
+                  for i in range(n): clusters[uf.find(i)].append(i)
+                  pred_removed=[False]*n
+                  for inds in clusters.values():
+                      if rep_mode=="first":
+                          rep=min(inds)
+                      elif rep_mode=="doi":
+                          rep=max(inds,key=lambda i:(bool(records[i].doi),bool(records[i].abstract),len(records[i].authors),bool(records[i].journal),records[i].year is not None,len(records[i].title),-i))
+                      else:
+                          rep=max(inds,key=lambda i: ConfidenceDeduplicationEngine._record_quality(records[i]))
+                      for i in inds: pred_removed[i]=(i!=rep)
+                  tp=sum(g and p for g,p in zip(gold_removed,pred_removed)); tn=sum((not g) and (not p) for g,p in zip(gold_removed,pred_removed))
+                  fp=sum((not g) and p for g,p in zip(gold_removed,pred_removed)); fn=sum(g and (not p) for g,p in zip(gold_removed,pred_removed))
+                  sens=tp/(tp+fn); spec=tn/(tn+fp); prec=tp/(tp+fp) if tp+fp else 1; f1=2*prec*sens/(prec+sens) if prec+sens else 0
+                  pred_groups=[uf.find(i) for i in range(n)]
+                  pc=defaultdict(list); gc=defaultdict(list)
+                  for i,g in enumerate(pred_groups): pc[g].append(i)
+                  for i,g in enumerate(gold_groups): gc[g].append(i)
+                  removed=sum(max(0,len({gold_groups[i] for i in inds})-1) for inds in pc.values())
+                  missed=sum(max(0,len({pred_groups[i] for i in inds})-1) for inds in gc.values())
+                  gd=n-len(gc)
+                  rows[vn]=dict(sensitivity=sens,specificity=spec,precision=prec,f1=f1,fp=fp,fn=fn,
+                                partition_duplicate_recall=(1-missed/gd if gd else 1),
+                                partition_singular_retention=1-removed/len(gc),
+                                candidate_pairs=candidate_count,review_pairs=review_counts.get(vn,0))
+              return rows
+
+          outrows=[]
+          for dname,fn in [("Diabetes","Diabetes_duplicates_labelled.csv"),("Neuroimaging","NeuroImaging_duplicates_labelled.csv")]:
+              p=DATA/fn
+              part=ExternalGoldDataset.from_delimited(p,name=dname,group_column="duplicateid")
+              rem=ExternalRemovalGoldDataset.from_delimited(p,name=dname,label_column="label")
+              records=part.records; n=len(records)
+              engine=ConfidenceDeduplicationEngine()
+              pairs,_=engine._candidate_pairs(records)
+              ufs={vn:UF(n) for vn in variants}; reviews={vn:0 for vn in variants}
+              for i,j in sorted(pairs):
+                  feats=engine._features(records[i],records[j])
+                  for vn,v in variants.items():
+                      d=decide(feats,records[i],records[j],v)
+                      if d=="AUTO": ufs[vn].union(i,j)
+                      elif d=="REVIEW": reviews[vn]+=1
+              rows=cluster_metrics(records,rem.gold_removed,part.gold_group_ids,ufs,reviews,len(pairs))
+              for vn,m in rows.items(): outrows.append(dict(dataset=dname,variant=vn,**m))
+              # representative criteria on baseline partition only
+              baseuf={"representative_first_record":ufs["baseline"],"representative_doi_priority":ufs["baseline"]}
+              for mode,vn in [("first","representative_first_record"),("doi","representative_doi_priority")]:
+                  rr=cluster_metrics(records,rem.gold_removed,part.gold_group_ids,{vn:ufs["baseline"]},{vn:reviews["baseline"]},len(pairs),rep_mode=mode)[vn]
+                  outrows.append(dict(dataset=dname,variant=vn,**rr))
+              # identifier-only blocking: independently score only identifier candidates using baseline rules
+              ie=IdentifierOnly(); ipairs,_=ie._candidate_pairs(records); uf=UF(n); rv=0
+              for i,j in sorted(ipairs):
+                  feats=engine._features(records[i],records[j]); d=decide(feats,records[i],records[j],variants["baseline"])
+                  if d=="AUTO": uf.union(i,j)
+                  elif d=="REVIEW": rv+=1
+              rr=cluster_metrics(records,rem.gold_removed,part.gold_group_ids,{"identifier_only_blocking":uf},{"identifier_only_blocking":rv},len(ipairs))["identifier_only_blocking"]
+              outrows.append(dict(dataset=dname,variant="identifier_only_blocking",**rr))
+          (OUT/"ablation_results.json").write_text(json.dumps(outrows,indent=2),encoding="utf-8")
+          print(json.dumps(outrows,indent=2))
+          PY
+          python /tmp/opt.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r3c6-optimized-ablation
+          path: r3c6_opt/
+          retention-days: 30
