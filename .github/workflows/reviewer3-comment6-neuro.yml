@@ -1,0 +1,117 @@
+name: Reviewer 3 Comment 6 neuro ablation
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ablation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a89033dfe716ff7beae2465bdb8852d82dee35fc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Fetch
+        run: |
+          python benchmarks/fetch_asysd_validation.py --destination external_validation_data/asysd_raw
+          python benchmarks/normalize_asysd_encoding.py external_validation_data/asysd_raw external_validation_data/asysd_utf8
+      - name: Ablation
+        run: |
+          cat > /tmp/neuro.py <<'PY'
+          import json
+          from collections import defaultdict
+          from pathlib import Path
+          from metaevidence.external_validation import ExternalGoldDataset, ExternalRemovalGoldDataset, DedupPartitionBenchmark
+          from metaevidence.dedup import ConfidenceDeduplicationEngine
+          DATA=Path("external_validation_data/asysd_utf8"); OUT=Path("r3c6_neuro"); OUT.mkdir(exist_ok=True)
+
+          class ScoreAblationEngine(ConfidenceDeduplicationEngine):
+              def __init__(self, zero_weights=(), **kwargs):
+                  w=dict(self.DEFAULT_WEIGHTS)
+                  for k in zero_weights: w[k]=0.0
+                  super().__init__(weights=w, **kwargs)
+
+          def load(name,fn):
+              p=DATA/fn
+              return ExternalGoldDataset.from_delimited(p,name=name,group_column="duplicateid"), ExternalRemovalGoldDataset.from_delimited(p,name=name,label_column="label")
+
+          def eval_metrics(part,rem,res,selector=None):
+              pg=DedupPartitionBenchmark._predicted_groups(rem.n_records,res)
+              cl=defaultdict(list)
+              for i,g in enumerate(pg): cl[g].append(i)
+              pred=[False]*rem.n_records
+              for inds in cl.values():
+                  rep=(max(inds,key=lambda i: ConfidenceDeduplicationEngine._record_quality(rem.records[i])) if selector is None else selector(inds,rem.records))
+                  for i in inds: pred[i]=(i!=rep)
+              tp=sum(g and p for g,p in zip(rem.gold_removed,pred)); tn=sum((not g) and (not p) for g,p in zip(rem.gold_removed,pred))
+              fp=sum((not g) and p for g,p in zip(rem.gold_removed,pred)); fn=sum(g and (not p) for g,p in zip(rem.gold_removed,pred))
+              sens=tp/(tp+fn); spec=tn/(tn+fp); prec=tp/(tp+fp) if tp+fp else 1; f1=2*prec*sens/(prec+sens) if prec+sens else 0
+              gc=defaultdict(list); pc=defaultdict(list)
+              for i,g in enumerate(part.gold_group_ids): gc[g].append(i)
+              for i,g in enumerate(pg): pc[g].append(i)
+              removed=sum(max(0,len({part.gold_group_ids[i] for i in inds})-1) for inds in pc.values())
+              missed=sum(max(0,len({pg[i] for i in inds})-1) for inds in gc.values())
+              gd=part.n_records-len(gc)
+              return dict(sensitivity=sens,specificity=spec,precision=prec,f1=f1,fp=fp,fn=fn,review_pairs=len(res.review_queue),
+                          partition_duplicate_recall=(1-missed/gd if gd else 1),partition_singular_retention=1-removed/len(gc),
+                          candidate_pairs=res.stats.candidate_pairs,auto_merge_pairs=res.stats.auto_merge_pairs)
+
+          def first_sel(inds,recs): return min(inds)
+          def doi_sel(inds,recs):
+              return max(inds,key=lambda i:(bool(recs[i].doi),bool(recs[i].abstract),len(recs[i].authors),bool(recs[i].journal),recs[i].year is not None,len(recs[i].title),-i))
+
+          part,rem=load("Neuroimaging","NeuroImaging_duplicates_labelled.csv")
+          variants=[
+            ("baseline",ConfidenceDeduplicationEngine()),
+            ("no_identifier_score",ScoreAblationEngine(zero_weights=["doi_exact","doi_conflict","strong_id_exact","strong_id_conflict"])),
+            ("no_title_score",ScoreAblationEngine(zero_weights=["title_similarity","title_token_jaccard"])),
+            ("no_author_year_journal_score",ScoreAblationEngine(zero_weights=["author_similarity","year_similarity","journal_similarity"])),
+            ("no_volume_issue_pages_score",ScoreAblationEngine(zero_weights=["volume_exact","issue_exact","pages_exact"])),
+            ("auto_thr_0.970",ConfidenceDeduplicationEngine(auto_merge_threshold=.970)),
+            ("auto_thr_0.995",ConfidenceDeduplicationEngine(auto_merge_threshold=.995)),
+            ("review_thr_0.60",ConfidenceDeduplicationEngine(review_threshold=.60)),
+            ("review_thr_0.90",ConfidenceDeduplicationEngine(review_threshold=.90)),
+            ("fuzzy_thr_0.90",ConfidenceDeduplicationEngine(fuzzy_threshold=.90)),
+            ("fuzzy_thr_0.98",ConfidenceDeduplicationEngine(fuzzy_threshold=.98)),
+          ]
+          rows=[]; base=None
+          for name,eng in variants:
+              res=eng.deduplicate(part.records)
+              if name=="baseline": base=res
+              rows.append(dict(dataset="Neuroimaging",variant=name,**eval_metrics(part,rem,res)))
+          rows.append(dict(dataset="Neuroimaging",variant="representative_first_record",**eval_metrics(part,rem,base,first_sel)))
+          rows.append(dict(dataset="Neuroimaging",variant="representative_doi_priority",**eval_metrics(part,rem,base,doi_sel)))
+
+          # candidate-only blocking recall for both development corpora
+          for dname,fn in [("Diabetes","Diabetes_duplicates_labelled.csv"),("Neuroimaging","NeuroImaging_duplicates_labelled.csv")]:
+              p,_=load(dname,fn)
+              eng=ConfidenceDeduplicationEngine()
+              cand,exh=eng._candidate_pairs(p.records); cand=set(cand)
+              members=defaultdict(list)
+              for i,g in enumerate(p.gold_group_ids): members[g].append(i)
+              total=hit=0
+              for inds in members.values():
+                  for a in range(len(inds)):
+                      for b in range(a+1,len(inds)):
+                          total+=1; pair=(min(inds[a],inds[b]),max(inds[a],inds[b]))
+                          if pair in cand: hit+=1
+              rows.append(dict(dataset=dname,variant="blocking_recall_default",gold_pairs=total,candidate_gold_pairs=hit,
+                               blocking_recall=(hit/total if total else 1),candidate_pairs=len(cand),exhaustive=exh))
+          (OUT/"neuro_ablation.json").write_text(json.dumps(rows,indent=2),encoding="utf-8")
+          print(json.dumps(rows,indent=2))
+          PY
+          python /tmp/neuro.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r3c6-neuro-ablation
+          path: r3c6_neuro/
