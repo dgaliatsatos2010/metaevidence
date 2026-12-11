@@ -1,0 +1,148 @@
+name: Reviewer 3 Comment 5 diagnostics
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a89033dfe716ff7beae2465bdb8852d82dee35fc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install frozen package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Fetch and normalize ASySD benchmark files
+        run: |
+          python benchmarks/fetch_asysd_validation.py --destination external_validation_data/asysd_raw
+          python benchmarks/normalize_asysd_encoding.py external_validation_data/asysd_raw external_validation_data/asysd_utf8
+      - name: Create diagnostic worker
+        run: |
+          cat > /tmp/r3c5_worker.py <<'PY'
+          import sys, json, time, resource
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          from metaevidence.external_validation import ExternalGoldDataset
+          from metaevidence.dedup import ConfidenceDeduplicationEngine, DeduplicationDecision
+
+          path=Path(sys.argv[1]); name=sys.argv[2]; out=Path(sys.argv[3])
+          ds=ExternalGoldDataset.from_delimited(path, name=name, group_column="duplicateid")
+          engine=ConfidenceDeduplicationEngine()
+          pairs, exhaustive=engine._candidate_pairs(ds.records)
+
+          group_counts=Counter(ds.gold_group_ids)
+          total_gold_pairs=sum(n*(n-1)//2 for n in group_counts.values() if n>1)
+          candidate_gold_pairs=sum(1 for i,j in pairs if ds.gold_group_ids[i]==ds.gold_group_ids[j])
+          blocking_recall=candidate_gold_pairs/total_gold_pairs if total_gold_pairs else 1.0
+
+          t0=time.perf_counter()
+          result=engine.deduplicate(ds.records)
+          dedup_seconds=time.perf_counter()-t0
+
+          review_true=sum(1 for a in result.review_queue if ds.gold_group_ids[a.left_index]==ds.gold_group_ids[a.right_index])
+          review_total=len(result.review_queue)
+
+          gold_dec=Counter()
+          false_auto=[]
+          missed_gold=[]
+          for a in result.assessments:
+              same=ds.gold_group_ids[a.left_index]==ds.gold_group_ids[a.right_index]
+              if same:
+                  gold_dec[a.decision.value]+=1
+                  if a.decision != DeduplicationDecision.AUTO_MERGE:
+                      missed_gold.append(a)
+              elif a.decision == DeduplicationDecision.AUTO_MERGE:
+                  false_auto.append(a)
+
+          def feature_summary(items):
+              c=Counter()
+              for a in items:
+                  f=a.features
+                  if f.doi_exact: c["doi_exact"]+=1
+                  if f.doi_conflict: c["doi_conflict"]+=1
+                  if f.title_similarity is None: c["title_missing_or_unscored"]+=1
+                  elif f.title_similarity < 0.90: c["title_similarity_lt_0.90"]+=1
+                  if f.author_similarity is None: c["author_missing"]+=1
+                  elif f.author_similarity < 0.5: c["author_similarity_lt_0.5"]+=1
+                  if f.year_similarity is None: c["year_missing"]+=1
+                  elif f.year_similarity < 0.75: c["year_difference_gt_1"]+=1
+                  if f.journal_similarity is None: c["journal_missing"]+=1
+                  elif f.journal_similarity < 0.5: c["journal_similarity_lt_0.5"]+=1
+                  for rule in a.rules:
+                      c["rule:"+rule]+=1
+              return dict(c.most_common())
+
+          # Candidate-generation miss metadata: summarize gold pairs not in candidate set.
+          # Enumerate only true duplicate groups; these corpora have manageable group sizes.
+          cand=set(pairs)
+          candidate_miss_count=0
+          miss_meta=Counter()
+          members=defaultdict(list)
+          for idx,g in enumerate(ds.gold_group_ids): members[g].append(idx)
+          for g, inds in members.items():
+              if len(inds)<2: continue
+              for x in range(len(inds)):
+                  for y in range(x+1,len(inds)):
+                      i,j=inds[x],inds[y]
+                      p=(i,j) if i<j else (j,i)
+                      if p in cand: continue
+                      candidate_miss_count+=1
+                      a,b=ds.records[i],ds.records[j]
+                      if not a.doi or not b.doi: miss_meta["doi_missing_one_or_both"]+=1
+                      elif a.doi != b.doi: miss_meta["doi_nonmatching"]+=1
+                      if not a.authors or not b.authors: miss_meta["author_missing_one_or_both"]+=1
+                      if a.year is None or b.year is None: miss_meta["year_missing_one_or_both"]+=1
+                      elif abs(a.year-b.year)>1: miss_meta["year_difference_gt_1"]+=1
+                      if not a.journal or not b.journal: miss_meta["journal_missing_one_or_both"]+=1
+
+          peak_kb=resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+          data={
+            "dataset":name,
+            "records":len(ds.records),
+            "gold_publications":len(group_counts),
+            "gold_duplicate_pairs":total_gold_pairs,
+            "candidate_pairs":len(pairs),
+            "candidate_gold_pairs":candidate_gold_pairs,
+            "blocking_recall":blocking_recall,
+            "candidate_generation_missed_gold_pairs":candidate_miss_count,
+            "gold_candidate_decisions":dict(gold_dec),
+            "review_pairs":review_total,
+            "review_true_duplicate_pairs":review_true,
+            "review_true_duplicate_rate": review_true/review_total if review_total else None,
+            "false_auto_merge_pairs":len(false_auto),
+            "false_auto_merge_feature_summary":feature_summary(false_auto),
+            "non_auto_gold_candidate_pairs":len(missed_gold),
+            "non_auto_gold_feature_summary":feature_summary(missed_gold),
+            "candidate_miss_metadata_summary":dict(miss_meta),
+            "dedup_seconds":dedup_seconds,
+            "peak_rss_kb":peak_kb,
+            "used_exhaustive_pairing":exhaustive,
+          }
+          out.write_text(json.dumps(data,indent=2),encoding="utf-8")
+          print(json.dumps(data,indent=2))
+          PY
+      - name: Run Cardiac diagnostics
+        run: python /tmp/r3c5_worker.py external_validation_data/asysd_utf8/Cardiac_duplicates_labelled.csv cardiac /tmp/cardiac.json
+      - name: Run Depression diagnostics
+        run: python /tmp/r3c5_worker.py external_validation_data/asysd_utf8/Depression_duplicates_labelled.csv depression /tmp/depression.json
+      - name: Run SRSR diagnostics
+        run: python /tmp/r3c5_worker.py external_validation_data/asysd_utf8/SRSR_duplicates_labelled.csv srsr /tmp/srsr.json
+      - name: Collect
+        run: |
+          mkdir -p r3c5_outputs
+          cp /tmp/cardiac.json /tmp/depression.json /tmp/srsr.json r3c5_outputs/
+          cp external_validation_data/asysd_utf8/encoding_normalization_manifest.json r3c5_outputs/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r3c5-diagnostics
+          path: r3c5_outputs/
+          retention-days: 30
