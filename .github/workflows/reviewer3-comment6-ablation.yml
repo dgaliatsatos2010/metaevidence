@@ -1,0 +1,166 @@
+name: Reviewer 3 Comment 6 ablation
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ablation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a89033dfe716ff7beae2465bdb8852d82dee35fc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install frozen package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Fetch and normalize ASySD benchmark files
+        run: |
+          python benchmarks/fetch_asysd_validation.py --destination external_validation_data/asysd_raw
+          python benchmarks/normalize_asysd_encoding.py external_validation_data/asysd_raw external_validation_data/asysd_utf8
+      - name: Run development-set ablation
+        run: |
+          cat > /tmp/r3c6_ablation.py <<'PY'
+          import json, math
+          from dataclasses import replace
+          from pathlib import Path
+          from collections import defaultdict
+
+          from metaevidence.external_validation import ExternalGoldDataset, ExternalRemovalGoldDataset, DedupPartitionBenchmark, RemovalLabelBenchmark
+          from metaevidence.dedup import ConfidenceDeduplicationEngine
+
+          DATA = Path("external_validation_data/asysd_utf8")
+          OUT = Path("r3c6_outputs"); OUT.mkdir(exist_ok=True)
+
+          class ScoreAblationEngine(ConfidenceDeduplicationEngine):
+              def __init__(self, zero_weights=(), **kwargs):
+                  w=dict(self.DEFAULT_WEIGHTS)
+                  for k in zero_weights: w[k]=0.0
+                  super().__init__(weights=w, **kwargs)
+
+          def load(name, fn):
+              p=DATA/fn
+              part=ExternalGoldDataset.from_delimited(p,name=name,group_column="duplicateid")
+              rem=ExternalRemovalGoldDataset.from_delimited(p,name=name,label_column="label")
+              return part, rem
+
+          def removal_metrics_from_clusters(rem, result, selector):
+              groups=DedupPartitionBenchmark._predicted_groups(rem.n_records,result)
+              clusters=defaultdict(list)
+              for i,g in enumerate(groups): clusters[g].append(i)
+              pred=[False]*rem.n_records
+              for inds in clusters.values():
+                  rep=selector(inds, rem.records)
+                  for i in inds: pred[i]=(i!=rep)
+              tp=sum(g and p for g,p in zip(rem.gold_removed,pred))
+              tn=sum((not g) and (not p) for g,p in zip(rem.gold_removed,pred))
+              fp=sum((not g) and p for g,p in zip(rem.gold_removed,pred))
+              fn=sum(g and (not p) for g,p in zip(rem.gold_removed,pred))
+              sens=tp/(tp+fn) if tp+fn else 1.0
+              spec=tn/(tn+fp) if tn+fp else 1.0
+              prec=tp/(tp+fp) if tp+fp else 1.0
+              f1=2*prec*sens/(prec+sens) if prec+sens else 0.0
+              return dict(tp=tp,tn=tn,fp=fp,fn=fn,sensitivity=sens,specificity=spec,precision=prec,f1=f1)
+
+          def first_sel(inds, recs): return min(inds)
+          def doi_complete_sel(inds,recs):
+              def key(i):
+                  r=recs[i]
+                  completeness=sum([
+                      bool(r.title), bool(r.abstract), bool(r.authors), r.year is not None,
+                      bool(r.journal), bool(r.doi), bool(r.pmid)
+                  ])
+                  return (bool(r.doi), completeness, len(r.abstract or ""), len(r.title or ""), -i)
+              return max(inds,key=key)
+
+          datasets=[
+             ("Diabetes","Diabetes_duplicates_labelled.csv"),
+             ("Neuroimaging","NeuroImaging_duplicates_labelled.csv")
+          ]
+
+          rows=[]
+          # variants: baseline, score feature groups, thresholds, fuzzy, blocking
+          feature_groups={
+            "no_identifier_score":["doi_exact","doi_conflict","strong_id_exact","strong_id_conflict"],
+            "no_title_score":["title_similarity","title_token_jaccard"],
+            "no_author_year_journal_score":["author_similarity","year_similarity","journal_similarity"],
+            "no_volume_issue_pages_score":["volume_exact","issue_exact","pages_exact"],
+          }
+          variants=[("baseline",lambda:ConfidenceDeduplicationEngine())]
+          for nm,keys in feature_groups.items():
+              variants.append((nm,lambda keys=keys:ScoreAblationEngine(zero_weights=keys)))
+          variants += [
+             ("auto_thr_0.970",lambda:ConfidenceDeduplicationEngine(auto_merge_threshold=0.970)),
+             ("auto_thr_0.995",lambda:ConfidenceDeduplicationEngine(auto_merge_threshold=0.995)),
+             ("review_thr_0.60",lambda:ConfidenceDeduplicationEngine(review_threshold=0.60)),
+             ("review_thr_0.90",lambda:ConfidenceDeduplicationEngine(review_threshold=0.90)),
+             ("fuzzy_thr_0.90",lambda:ConfidenceDeduplicationEngine(fuzzy_threshold=0.90)),
+             ("fuzzy_thr_0.98",lambda:ConfidenceDeduplicationEngine(fuzzy_threshold=0.98)),
+          ]
+
+          for dname,fn in datasets:
+              part,rem=load(dname,fn)
+              for vname,maker in variants:
+                  eng=maker()
+                  pr=DedupPartitionBenchmark.evaluate(part,engine=eng)
+                  rr=RemovalLabelBenchmark.evaluate(rem,engine=eng,retention_mode="engine_quality")
+                  rows.append(dict(
+                     dataset=dname,variant=vname,
+                     sensitivity=rr.metrics.sensitivity,specificity=rr.metrics.specificity,
+                     precision=rr.metrics.precision,f1=rr.metrics.f1,
+                     false_unique_removals=rr.metrics.false_positive,
+                     missed_duplicates=rr.metrics.false_negative,
+                     review_pairs=rr.metrics.review_pairs,
+                     partition_duplicate_recall=pr.metrics.duplicate_recall,
+                     partition_singular_retention=pr.metrics.singular_retention,
+                     candidate_pairs=pr.metrics.candidate_pairs
+                  ))
+
+              # Blocking comparison:
+              for vname,eng in [
+                 ("blocking_forced",ConfidenceDeduplicationEngine(exhaustive_limit=2)),
+                 ("exhaustive_forced",ConfidenceDeduplicationEngine(exhaustive_limit=100000))
+              ]:
+                  pr=DedupPartitionBenchmark.evaluate(part,engine=eng)
+                  rr=RemovalLabelBenchmark.evaluate(rem,engine=eng,retention_mode="engine_quality")
+                  rows.append(dict(
+                     dataset=dname,variant=vname,
+                     sensitivity=rr.metrics.sensitivity,specificity=rr.metrics.specificity,
+                     precision=rr.metrics.precision,f1=rr.metrics.f1,
+                     false_unique_removals=rr.metrics.false_positive,
+                     missed_duplicates=rr.metrics.false_negative,
+                     review_pairs=rr.metrics.review_pairs,
+                     partition_duplicate_recall=pr.metrics.duplicate_recall,
+                     partition_singular_retention=pr.metrics.singular_retention,
+                     candidate_pairs=pr.metrics.candidate_pairs
+                  ))
+
+              # Representative criteria on baseline clusters.
+              baseline=ConfidenceDeduplicationEngine().deduplicate(rem.records)
+              default_metrics=RemovalLabelBenchmark.evaluate(rem,engine=ConfidenceDeduplicationEngine(),retention_mode="engine_quality").metrics
+              rows.append(dict(dataset=dname,variant="representative_default_quality",
+                    sensitivity=default_metrics.sensitivity,specificity=default_metrics.specificity,precision=default_metrics.precision,f1=default_metrics.f1,
+                    false_unique_removals=default_metrics.false_positive,missed_duplicates=default_metrics.false_negative,review_pairs=default_metrics.review_pairs,
+                    partition_duplicate_recall=None,partition_singular_retention=None,candidate_pairs=default_metrics.candidate_pairs))
+              for vname,sel in [("representative_first_record",first_sel),("representative_doi_completeness",doi_complete_sel)]:
+                  m=removal_metrics_from_clusters(rem,baseline,sel)
+                  rows.append(dict(dataset=dname,variant=vname,**m,
+                    false_unique_removals=m["fp"],missed_duplicates=m["fn"],review_pairs=len(baseline.review_queue),
+                    partition_duplicate_recall=None,partition_singular_retention=None,candidate_pairs=baseline.stats.candidate_pairs))
+
+          (OUT/"ablation_results.json").write_text(json.dumps(rows,indent=2),encoding="utf-8")
+          print(json.dumps(rows,indent=2))
+          PY
+          python /tmp/r3c6_ablation.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r3c6-ablation
+          path: r3c6_outputs/
+          retention-days: 30
