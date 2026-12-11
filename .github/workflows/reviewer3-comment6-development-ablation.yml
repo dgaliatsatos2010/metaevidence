@@ -1,0 +1,169 @@
+name: Reviewer 3 Comment 6 development ablation
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  ablation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a89033dfe716ff7beae2465bdb8852d82dee35fc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install frozen package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Fetch and normalize ASySD development files
+        run: |
+          python benchmarks/fetch_asysd_validation.py --destination external_validation_data/asysd_raw
+          python benchmarks/normalize_asysd_encoding.py external_validation_data/asysd_raw external_validation_data/asysd_utf8
+      - name: Create development-only ablation worker
+        run: |
+          cat > /tmp/r3c6_ablation.py <<'PY'
+          import json, math
+          from collections import Counter, defaultdict
+          from pathlib import Path
+          from metaevidence.external_validation import ExternalRemovalGoldDataset, ExternalGoldDataset, RemovalLabelBenchmark, DedupPartitionBenchmark
+          from metaevidence.dedup import ConfidenceDeduplicationEngine, _norm_text, _substantive_tokens, _lead_author_key, _metadata_text
+
+          ROOT=Path("external_validation_data/asysd_utf8")
+          DATASETS={
+            "Diabetes":ROOT/"Diabetes_duplicates_labelled.csv",
+            "Neuroimaging":ROOT/"NeuroImaging_duplicates_labelled.csv",
+          }
+
+          base_weights=dict(ConfidenceDeduplicationEngine.DEFAULT_WEIGHTS)
+
+          def run_engine(ds, **kwargs):
+              eng=ConfidenceDeduplicationEngine(**kwargs)
+              res=RemovalLabelBenchmark.evaluate(ds, engine=eng, retention_mode="engine_quality")
+              m=res.metrics
+              return {
+                "sensitivity":m.sensitivity,"specificity":m.specificity,"precision":m.precision,
+                "f1":m.f1,"accuracy":m.accuracy,"false_unique_removals":m.false_positive,
+                "missed_duplicates":m.false_negative,"review_pairs":m.review_pairs,
+                "candidate_pairs":m.candidate_pairs,"predicted_removed":m.predicted_duplicates_removed
+              }, res.deduplication
+
+          # Representative evaluation on fixed predicted clusters.
+          def representative_metrics(ds, dedup_result, criterion):
+              groups=DedupPartitionBenchmark._predicted_groups(ds.n_records,dedup_result)
+              clusters=defaultdict(list)
+              for i,g in enumerate(groups): clusters[g].append(i)
+              pred=[False]*ds.n_records
+              def key(i):
+                  r=ds.records[i]
+                  if criterion=="baseline_quality":
+                      return ConfidenceDeduplicationEngine._record_quality(r)
+                  if criterion=="first_record":
+                      return -i
+                  if criterion=="richest_text":
+                      return ((1 if r.abstract else 0), len(r.abstract or ""), len(r.title or ""), len(r.authors), 1 if r.doi else 0)
+                  if criterion=="identifier_first":
+                      return ((1 if r.doi else 0), len(r.identifiers), 1 if r.abstract else 0, len(r.authors), len(r.title or ""))
+                  raise ValueError(criterion)
+              for inds in clusters.values():
+                  rep=max(inds,key=key)
+                  for i in inds: pred[i]=(i!=rep)
+              m=RemovalLabelBenchmark._metrics(ds,pred,dedup_result)
+              return {"criterion":criterion,"sensitivity":m.sensitivity,"specificity":m.specificity,"precision":m.precision,"f1":m.f1,"false_unique_removals":m.false_positive,"missed_duplicates":m.false_negative}
+
+          results={"feature_ablation":[],"threshold_sensitivity":[],"representative_sensitivity":[],"blocking_ablation":[]}
+
+          for name,path in DATASETS.items():
+              ds=ExternalRemovalGoldDataset.from_delimited(path,name=name)
+              base_m,base_result=run_engine(ds)
+              results["feature_ablation"].append({"dataset":name,"variant":"baseline",**base_m})
+
+              feature_variants={
+                "no_identifier_weights":["doi_exact","doi_conflict","strong_id_exact","strong_id_conflict"],
+                "no_title_weights":["title_similarity","title_token_jaccard"],
+                "no_author_year_journal_weights":["author_similarity","year_similarity","journal_similarity"],
+                "no_volume_issue_pages_weights":["volume_exact","issue_exact","pages_exact"],
+                "no_publication_form_weight":["publication_form_conflict"],
+              }
+              for v,keys in feature_variants.items():
+                  w=dict(base_weights)
+                  for k in keys:w[k]=0.0
+                  m,_=run_engine(ds,weights=w)
+                  results["feature_ablation"].append({"dataset":name,"variant":v,**m})
+
+              for a in [0.97,0.985,0.995]:
+                  m,_=run_engine(ds,auto_merge_threshold=a,review_threshold=0.75,fuzzy_threshold=0.94)
+                  results["threshold_sensitivity"].append({"dataset":name,"parameter":"auto_merge_threshold","value":a,**m})
+              for rthr in [0.65,0.75,0.85]:
+                  m,_=run_engine(ds,auto_merge_threshold=0.985,review_threshold=rthr,fuzzy_threshold=0.94)
+                  results["threshold_sensitivity"].append({"dataset":name,"parameter":"review_threshold","value":rthr,**m})
+              for fthr in [0.90,0.94,0.97]:
+                  m,_=run_engine(ds,auto_merge_threshold=0.985,review_threshold=0.75,fuzzy_threshold=fthr)
+                  results["threshold_sensitivity"].append({"dataset":name,"parameter":"fuzzy_title_threshold","value":fthr,**m})
+
+              for crit in ["baseline_quality","first_record","richest_text","identifier_first"]:
+                  results["representative_sensitivity"].append({"dataset":name,**representative_metrics(ds,base_result,crit)})
+
+          # Blocking-rule ablation on Neuroimaging only (the >2000-record development set).
+          path=DATASETS["Neuroimaging"]
+          gd=ExternalGoldDataset.from_delimited(path,name="Neuroimaging",group_column="duplicateid")
+          recs=gd.records
+          gold=gd.gold_group_ids
+          members=defaultdict(list)
+          for i,g in enumerate(gold):members[g].append(i)
+          gold_pairs=set()
+          for inds in members.values():
+              if len(inds)>1:
+                  for a in range(len(inds)):
+                      for b in range(a+1,len(inds)):gold_pairs.add((inds[a],inds[b]))
+
+          family_blocks={k:defaultdict(list) for k in ["identifier","title","author_year","jvp"]}
+          for idx,r in enumerate(recs):
+              if r.doi: family_blocks["identifier"][f"doi:{r.doi}"].append(idx)
+              for attr in ("pmid","wos_ut","scopus_eid","openalex_id"):
+                  val=getattr(r,attr)
+                  if val: family_blocks["identifier"][f"{attr}:{str(val).lower()}"].append(idx)
+              title=_norm_text(r.title)
+              if title:
+                  family_blocks["title"][f"title_exact:{title}"].append(idx)
+                  sig_tokens=sorted(_substantive_tokens(r.title))[:4]
+                  if sig_tokens:
+                      sig="|".join(sig_tokens)
+                      if r.year is not None:
+                          for y in (r.year-1,r.year,r.year+1):family_blocks["title"][f"title_sig_year:{sig}:{y}"].append(idx)
+                      else:family_blocks["title"][f"title_sig:{sig}"].append(idx)
+              lead=_lead_author_key(r)
+              if lead and r.year is not None:
+                  for y in (r.year-1,r.year,r.year+1):family_blocks["author_year"][f"author_year:{lead}:{y}"].append(idx)
+              journal=_norm_text(r.journal); volume=_metadata_text(r,"volume"); pages=_metadata_text(r,"pages","page","page_range")
+              if journal and volume and pages:family_blocks["jvp"][f"jvp:{journal}:{_norm_text(volume)}:{_norm_text(pages)}"].append(idx)
+
+          def pairs_for(families):
+              pairs=set()
+              for fam in families:
+                  for block in family_blocks[fam].values():
+                      u=sorted(set(block))
+                      if len(u)>500:continue
+                      for p,i in enumerate(u):
+                          for j in u[p+1:]:pairs.add((i,j))
+              return pairs
+          allf=["identifier","title","author_year","jvp"]
+          for label,fams in [("default_all",allf)]+[(f"without_{x}",[f for f in allf if f!=x]) for x in allf]:
+              p=pairs_for(fams); hit=len(p & gold_pairs)
+              results["blocking_ablation"].append({"dataset":"Neuroimaging","variant":label,"candidate_pairs":len(p),"gold_duplicate_pairs":len(gold_pairs),"gold_pairs_captured":hit,"blocking_recall":hit/len(gold_pairs)})
+
+          Path("/tmp/r3c6_ablation.json").write_text(json.dumps(results,indent=2),encoding="utf-8")
+          print(json.dumps(results,indent=2))
+          PY
+      - name: Run development-only ablation
+        run: python /tmp/r3c6_ablation.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r3c6-development-ablation
+          path: /tmp/r3c6_ablation.json
+          retention-days: 30
