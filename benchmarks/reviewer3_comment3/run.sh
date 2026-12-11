@@ -2,6 +2,7 @@
 set -euo pipefail
 rm -rf reviewer3_comment3_outputs
 mkdir -p reviewer3_comment3_outputs/data
+python -m pip install --quiet pandas
 
 python - <<'PY'
 import json, urllib.request, pathlib, re, csv, math
@@ -109,16 +110,16 @@ simple_results={}
 for label in targets:
     path=datadir/f"{label.lower()}_final_labelled.csv"
     import pandas as pd
-    df=pd.read_csv(path,low_memory=False)
+    df=pd.read_csv(path,low_memory=False,encoding=("latin1" if label=="SRSR" else "utf-8-sig"),encoding_errors="replace")
     cols=list(df.columns)
     (out/f"{label.lower()}_columns.json").write_text(json.dumps(cols,indent=2))
     (out/f"{label.lower()}_head.json").write_text(df.head(5).to_json(orient="records",indent=2))
     # Rename likely case variants for lookup
-    cmap={c.lower():c for c in cols}
-    needed=["record_id","label"]
+    cmap={re.sub(r"[^a-z0-9]+","",c.lower()):c for c in cols}
+    needed=["recordid","label"]
     for n in needed:
         if n not in cmap: raise RuntimeError(f"{label}: missing {n}; cols={cols}")
-    rid=cmap["record_id"]; goldcol=cmap["label"]
+    rid=cmap["recordid"]; goldcol=cmap["label"]
     # Deterministic grouping: exact normalized DOI when present; otherwise exact normalized title+year+first-author.
     parent=list(range(len(df)))
     rank=[0]*len(df)
@@ -200,7 +201,12 @@ calc_metrics <- function(data, kept_ids){
 }
 
 run_one <- function(label,path){
-  d <- read.csv(path, stringsAsFactors=FALSE, check.names=FALSE)
+  d <- read.csv(path, stringsAsFactors=FALSE, check.names=FALSE, fileEncoding="latin1")
+  nm <- names(d)
+  key <- tolower(gsub("[^a-z0-9]","",nm))
+  rename_map <- c(author="author",year="year",journal="journal",doi="doi",title="title",pages="pages",volume="volume",number="number",abstract="abstract",recordid="record_id",isbn="isbn",label="label",source="source",duplicateid="gold_duplicate_id")
+  for(k in names(rename_map)){ if(k %in% key){ names(d)[match(k,key)] <- rename_map[[k]] } }
+  if(!"source" %in% names(d)) d$source <- "ASySD benchmark"
   # Avoid ASySD's rerun path if benchmark carries a gold duplicate_id field.
   if("duplicate_id" %in% names(d)) names(d)[names(d)=="duplicate_id"] <- "gold_duplicate_id"
   if(!"record_id" %in% names(d)) stop("record_id missing")
