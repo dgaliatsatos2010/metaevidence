@@ -1,0 +1,32 @@
+name: R3C6 frozen dev bundle
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: a89033dfe716ff7beae2465bdb8852d82dee35fc
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Fetch development data
+        run: |
+          python benchmarks/fetch_asysd_validation.py --destination external_validation_data/asysd_raw
+          python benchmarks/normalize_asysd_encoding.py external_validation_data/asysd_raw external_validation_data/asysd_utf8
+          mkdir -p r3c6_bundle/data
+          cp external_validation_data/asysd_utf8/Diabetes_duplicates_labelled.csv r3c6_bundle/data/
+          cp external_validation_data/asysd_utf8/NeuroImaging_duplicates_labelled.csv r3c6_bundle/data/
+          cp -r src r3c6_bundle/
+          cp pyproject.toml r3c6_bundle/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r3c6-frozen-dev-bundle
+          path: r3c6_bundle/
+          retention-days: 30
