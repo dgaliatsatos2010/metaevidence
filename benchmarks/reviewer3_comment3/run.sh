@@ -168,7 +168,7 @@ PY
 # Install only dependencies required to source and run ASySD deduplication code.
 Rscript - <<'RS'
 options(repos=c(CRAN="https://cloud.r-project.org"))
-pkgs <- c("dplyr","tidyr","RecordLinkage","utf8","igraph","progressr","shiny","rlang","XML","stringr","glue","readr")
+pkgs <- c("dplyr","tidyr","RecordLinkage","utf8","igraph","XML","stringr","glue","readr")
 need <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly=TRUE)]
 if(length(need)) install.packages(need, Ncpus=2)
 RS
