@@ -1,0 +1,119 @@
+name: Reviewer 5 AI adjudication export
+
+on:
+  push:
+    branches:
+      - reviewer5-ai-adjudication-20261212
+
+permissions:
+  contents: read
+
+jobs:
+  export-review-pairs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Verify frozen engine hash
+        shell: bash
+        run: |
+          python - <<'PY'
+          import hashlib, inspect
+          import metaevidence.dedup as d
+          p=inspect.getsourcefile(d)
+          h=hashlib.sha256(open(p,'rb').read()).hexdigest()
+          expected="3dfe93fb3b1a495a6e26ddca8ab0ab4b0f64bac047de3de07d1d5f1f893dca50"
+          print("dedup.py sha256:",h)
+          if h != expected:
+              raise SystemExit("Frozen engine hash mismatch")
+          PY
+      - name: Fetch and normalize ASySD
+        run: |
+          metaevidence fetch-asysd external/asysd
+          python benchmarks/normalize_asysd_encoding.py external/asysd external/asysd_utf8
+      - name: Export frozen REVIEW queues
+        shell: bash
+        run: |
+          mkdir -p adjudication_export
+          cat > /tmp/export_review.py <<'PY'
+          import csv, json, sys
+          from pathlib import Path
+          from metaevidence.external_validation import ExternalGoldDataset
+          from metaevidence.dedup import ConfidenceDeduplicationEngine, DeduplicationDecision
+
+          source=Path(sys.argv[1]); dataset=sys.argv[2]; outdir=Path(sys.argv[3])
+          ds=ExternalGoldDataset.from_delimited(source,name=dataset,group_column="duplicateid")
+          engine=ConfidenceDeduplicationEngine()
+          pairs,_=engine._candidate_pairs(ds.records)
+
+          blinded=[]
+          key=[]
+          for i,j in sorted(pairs):
+              a=engine.assess_pair(ds.records[i],ds.records[j],i,j)
+              if a.decision is not DeduplicationDecision.REVIEW:
+                  continue
+              l,r=ds.records[i],ds.records[j]
+              pair_id=f"{dataset}:{i}:{j}"
+              blinded.append({
+                  "pair_id":pair_id,
+                  "dataset":dataset,
+                  "left_record_id":ds.record_ids[i],
+                  "right_record_id":ds.record_ids[j],
+                  "left_title":l.title or "",
+                  "right_title":r.title or "",
+                  "left_authors":" | ".join(l.authors or []),
+                  "right_authors":" | ".join(r.authors or []),
+                  "left_year":l.year or "",
+                  "right_year":r.year or "",
+                  "left_journal":l.journal or "",
+                  "right_journal":r.journal or "",
+                  "left_doi":l.doi or "",
+                  "right_doi":r.doi or "",
+                  "left_volume":l.metadata.get("volume",""),
+                  "right_volume":r.metadata.get("volume",""),
+                  "left_issue":l.metadata.get("issue",""),
+                  "right_issue":r.metadata.get("issue",""),
+                  "left_pages":l.metadata.get("pages",""),
+                  "right_pages":r.metadata.get("pages",""),
+                  "left_abstract":l.abstract or "",
+                  "right_abstract":r.abstract or "",
+              })
+              key.append({
+                  "pair_id":pair_id,
+                  "gold_same_publication":ds.gold_group_ids[i]==ds.gold_group_ids[j],
+                  "left_gold_group":ds.gold_group_ids[i],
+                  "right_gold_group":ds.gold_group_ids[j],
+              })
+
+          def write_csv(path, rows):
+              with path.open("w",newline="",encoding="utf-8") as f:
+                  w=csv.DictWriter(f,fieldnames=list(rows[0].keys()))
+                  w.writeheader(); w.writerows(rows)
+
+          write_csv(outdir/f"{dataset}_review_blinded.csv",blinded)
+          write_csv(outdir/f"{dataset}_review_key.csv",key)
+          summary={
+              "dataset":dataset,
+              "records":len(ds.records),
+              "candidate_pairs":len(pairs),
+              "review_pairs":len(blinded),
+              "gold_same_count":sum(1 for x in key if x["gold_same_publication"]),
+          }
+          (outdir/f"{dataset}_summary.json").write_text(json.dumps(summary,indent=2),encoding="utf-8")
+          print(json.dumps(summary,indent=2))
+          PY
+          python /tmp/export_review.py external/asysd_utf8/Depression_duplicates_labelled.csv depression adjudication_export
+          python /tmp/export_review.py external/asysd_utf8/SRSR_duplicates_labelled.csv srsr adjudication_export
+          cp external/asysd_utf8/encoding_normalization_manifest.json adjudication_export/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reviewer5-review-pair-export
+          path: adjudication_export/
+          retention-days: 30
