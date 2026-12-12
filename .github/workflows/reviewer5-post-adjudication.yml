@@ -1,0 +1,191 @@
+name: Reviewer 5 post-adjudication evaluation
+
+on:
+  push:
+    branches:
+      - reviewer5-ai-adjudication-20261212
+
+permissions:
+  contents: read
+
+jobs:
+  post-adjudication:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install package
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e .
+      - name: Verify frozen engine hash
+        run: |
+          python - <<'PY'
+          import hashlib,inspect,metaevidence.dedup as d
+          h=hashlib.sha256(open(inspect.getsourcefile(d),'rb').read()).hexdigest()
+          expected="3dfe93fb3b1a495a6e26ddca8ab0ab4b0f64bac047de3de07d1d5f1f893dca50"
+          print(h)
+          assert h==expected
+          PY
+      - name: Fetch and normalize ASySD
+        run: |
+          metaevidence fetch-asysd external/asysd
+          python benchmarks/normalize_asysd_encoding.py external/asysd external/asysd_utf8
+      - name: Run locked post-adjudication analysis
+        shell: bash
+        run: |
+          mkdir -p post_adjudication
+          cat > /tmp/post_adj.py <<'PY'
+          import sys,json,re,hashlib
+          from pathlib import Path
+          from difflib import SequenceMatcher
+          from metaevidence.external_validation import ExternalGoldDataset, ExternalRemovalGoldDataset
+          from metaevidence.dedup import ConfidenceDeduplicationEngine, DeduplicationDecision
+
+          def norm(s):
+              s=(s or '').lower()
+              s=re.sub(r'[^a-z0-9]+',' ',s)
+              return ' '.join(s.split())
+          def compact(s): return re.sub(r'[^a-z0-9]+','',(s or '').lower())
+          def ratio(a,b):
+              a,b=norm(a),norm(b)
+              if not a or not b: return None
+              return SequenceMatcher(None,a,b).ratio()
+          def compact_ratio(a,b):
+              a,b=compact(a),compact(b)
+              if not a or not b: return None
+              return SequenceMatcher(None,a,b).ratio()
+          def ndoi(s):
+              x=compact(s)
+              return re.sub(r'^(https?dxdoiorg|https?doiorg|doi)','',x)
+          def year_diff(a,b):
+              if a is None or b is None: return None
+              return abs(int(a)-int(b))
+          def adjudicate(l,r):
+              ts=ratio(l.title,r.title); tc=compact_ratio(l.title,r.title)
+              au=compact_ratio(' | '.join(l.authors or []),' | '.join(r.authors or []))
+              js=ratio(l.journal or '',r.journal or '')
+              ab=ratio((l.abstract or '')[:3500],(r.abstract or '')[:3500])
+              yd=year_diff(l.year,r.year)
+              lp=norm(str(l.metadata.get('pages',''))); rp=norm(str(r.metadata.get('pages','')))
+              pages=bool(lp and rp and lp==rp)
+              lv=norm(str(l.metadata.get('volume',''))); rv=norm(str(r.metadata.get('volume','')))
+              volume=bool(lv and rv and lv==rv)
+              ld=ndoi(l.doi or ''); rd=ndoi(r.doi or '')
+              doi_exact=bool(ld and rd and ld==rd)
+              doi_conflict=bool(ld and rd and ld!=rd)
+              ycompat=(yd is None or yd<=1)
+              if doi_exact:
+                  return 'Same publication'
+              if tc is not None and tc>=0.985 and ycompat and ((au or 0)>=0.72 or pages or (js or 0)>=0.78):
+                  if not doi_conflict or ((au or 0)>=0.90 and (pages or (ab or 0)>=0.92)):
+                      return 'Same publication'
+              if ts is not None and ts>=0.94 and (au or 0)>=0.82 and ycompat and (pages or (js or 0)>=0.62 or (ab or 0)>=0.84):
+                  if not doi_conflict or ((ab or 0)>=0.93 and pages):
+                      return 'Same publication'
+              if (ab or 0)>=0.94 and (ts or 0)>=0.86 and ycompat and (au or 0)>=0.60:
+                  if not doi_conflict or ((ts or 0)>=0.96 and (au or 0)>=0.85):
+                      return 'Same publication'
+              if (ts or 0)>=0.90 and pages and volume and ycompat and (au or 0)>=0.65 and not doi_conflict:
+                  return 'Same publication'
+              if doi_conflict and (ts or 0)<0.90 and (ab or 0)<0.80:
+                  return 'Different publication'
+              if ts is not None and ts<0.72 and (ab is None or ab<0.72):
+                  return 'Different publication'
+              if yd is not None and yd>=3 and (ts or 0)<0.95 and not pages:
+                  return 'Different publication'
+              if ts is not None and ts<0.82 and (au is None or au<0.50) and not pages and (ab is None or ab<0.80):
+                  return 'Different publication'
+              return 'Uncertain'
+
+          class UF:
+              def __init__(self,n): self.p=list(range(n)); self.r=[0]*n
+              def find(self,x):
+                  while self.p[x]!=x:
+                      self.p[x]=self.p[self.p[x]]; x=self.p[x]
+                  return x
+              def union(self,a,b):
+                  a=self.find(a); b=self.find(b)
+                  if a==b:return
+                  if self.r[a]<self.r[b]: a,b=b,a
+                  self.p[b]=a
+                  if self.r[a]==self.r[b]:self.r[a]+=1
+
+          def metrics(pred,gold):
+              tp=sum(p and g for p,g in zip(pred,gold))
+              tn=sum((not p) and (not g) for p,g in zip(pred,gold))
+              fp=sum(p and (not g) for p,g in zip(pred,gold))
+              fn=sum((not p) and g for p,g in zip(pred,gold))
+              sens=tp/(tp+fn) if tp+fn else 0
+              spec=tn/(tn+fp) if tn+fp else 0
+              prec=tp/(tp+fp) if tp+fp else 0
+              f1=2*prec*sens/(prec+sens) if prec+sens else 0
+              acc=(tp+tn)/len(gold)
+              return dict(TP=tp,TN=tn,FP=fp,FN=fn,sensitivity=sens,specificity=spec,precision=prec,F1=f1,accuracy=acc)
+
+          def removed_from_uf(uf,records,engine):
+              groups={}
+              for i in range(len(records)): groups.setdefault(uf.find(i),[]).append(i)
+              pred=[False]*len(records)
+              for inds in groups.values():
+                  rep=max(inds,key=lambda idx:engine._record_quality(records[idx]))
+                  for i in inds:
+                      if i!=rep: pred[i]=True
+              return pred,len(groups)
+
+          path=Path(sys.argv[1]); name=sys.argv[2]; out=Path(sys.argv[3])
+          ds=ExternalGoldDataset.from_delimited(path,name=name,group_column='duplicateid')
+          rem=ExternalRemovalGoldDataset.from_delimited(path,name=name)
+          assert ds.record_ids==rem.record_ids
+          engine=ConfidenceDeduplicationEngine()
+          pairs,_=engine._candidate_pairs(ds.records)
+          uf_blind=UF(len(ds.records)); uf_post=UF(len(ds.records))
+          pair_counts={'Same publication':0,'Different publication':0,'Uncertain':0}
+          pair_gold={'same_same':0,'same_diff':0,'diff_same':0,'diff_diff':0,'unc_same':0,'unc_diff':0}
+          decisions=[]
+          for i,j in sorted(pairs):
+              a=engine.assess_pair(ds.records[i],ds.records[j],i,j)
+              if a.decision is DeduplicationDecision.AUTO_MERGE:
+                  uf_blind.union(i,j); uf_post.union(i,j)
+              elif a.decision is DeduplicationDecision.REVIEW:
+                  d=adjudicate(ds.records[i],ds.records[j])
+                  pair_counts[d]+=1
+                  same_gold=ds.gold_group_ids[i]==ds.gold_group_ids[j]
+                  if d=='Same publication':
+                      uf_post.union(i,j)
+                      pair_gold['same_same' if same_gold else 'same_diff']+=1
+                  elif d=='Different publication':
+                      pair_gold['diff_same' if same_gold else 'diff_diff']+=1
+                  else:
+                      pair_gold['unc_same' if same_gold else 'unc_diff']+=1
+                  decisions.append(f"{name}:{i}:{j}\t{d}")
+          pred_blind,nblind=removed_from_uf(uf_blind,ds.records,engine)
+          pred_post,npost=removed_from_uf(uf_post,ds.records,engine)
+          resolved=pair_gold['same_same']+pair_gold['same_diff']+pair_gold['diff_same']+pair_gold['diff_diff']
+          tp=pair_gold['same_same']; fp=pair_gold['same_diff']; fn=pair_gold['diff_same']; tn=pair_gold['diff_diff']
+          pp=tp/(tp+fp) if tp+fp else 0; rr=tp/(tp+fn) if tp+fn else 0
+          pf1=2*pp*rr/(pp+rr) if pp+rr else 0
+          result={
+            'dataset':name,'records':len(ds.records),'candidate_pairs':len(pairs),
+            'review_counts':pair_counts,'pair_gold_counts':pair_gold,
+            'resolved_coverage':resolved/sum(pair_counts.values()),
+            'resolved_pair_precision_same':pp,'resolved_pair_recall_same':rr,
+            'resolved_pair_f1_same':pf1,'resolved_pair_accuracy':(tp+tn)/resolved if resolved else 0,
+            'blind':metrics(pred_blind,rem.gold_removed),'blind_output_records':nblind,
+            'post_adjudication':metrics(pred_post,rem.gold_removed),'post_output_records':npost,
+            'additional_records_removed':sum(pred_post)-sum(pred_blind),
+            'decision_sha256':hashlib.sha256(('\n'.join(decisions)+'\n').encode()).hexdigest(),
+          }
+          out.write_text(json.dumps(result,indent=2),encoding='utf-8')
+          print(json.dumps(result,indent=2))
+          PY
+          python /tmp/post_adj.py external/asysd_utf8/Depression_duplicates_labelled.csv depression post_adjudication/depression.json
+          python /tmp/post_adj.py external/asysd_utf8/SRSR_duplicates_labelled.csv srsr post_adjudication/srsr.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reviewer5-post-adjudication-results
+          path: post_adjudication/
+          retention-days: 30
